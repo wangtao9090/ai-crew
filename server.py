@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 CLI Tools MCP Server — Token 优化重构版
-将 GitHub Copilot CLI 和 Gemini CLI 封装为 MCP 工具
+将 GitHub Copilot CLI、Gemini CLI 和豆包 CLI 封装为 MCP 工具
 
 核心策略（减少 Claude Token 消耗）：
   1. gemini_research    → 长文本 100% 落地文件，只返回摘要 + 路径
@@ -13,6 +13,7 @@ CLI Tools MCP Server — Token 优化重构版
 """
 
 import subprocess
+import tempfile
 import asyncio
 import re
 import os
@@ -75,6 +76,8 @@ DEFAULT_MODEL = "gemini-3-pro-preview"
 COPILOT_BIN    = os.path.expanduser("~/.local/bin/copilot")
 COPILOT_MODEL  = "gpt-5.4"
 COPILOT_EFFORT = "xhigh"
+DOUBAO_BIN = os.environ.get("DOUBAO_BIN", "doubao")
+DOUBAO_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 # ── Copilot Code Review 冷酷模式前缀（强制极简输出）────────────────────────
 COLD_REVIEW_PREFIX = (
@@ -90,7 +93,7 @@ COLD_REVIEW_PREFIX = (
 )
 
 # ── 小说去 AI 味 / 增人味 配置（预置 prompt，调 gemini-3.1-pro-preview）──────
-NOVEL_DEAI_MODEL  = "gemini-3.1-pro-preview"   # 实测：copilot 里唯一可用的 gemini 模型 id
+NOVEL_DEAI_MODEL  = "gemini-3.1-pro-preview"   # 未指定渠道时沿用 Copilot 默认模型
 NOVEL_DEAI_EFFORT = "high"
 NOVEL_DEAI_MAX_CHARS  = 200_000                # 单次输入上限，超过请分章（防超时/token 爆炸）
 NOVEL_DEAI_SYNC_LIMIT = 1600                   # ≤ 此字数走同步单次返回；超过自动转后台分块（规避客户端工具超时）
@@ -218,6 +221,51 @@ _noise_re = re.compile("|".join(STDERR_NOISE_PATTERNS))
 def filter_stderr(stderr: str) -> str:
     lines = [ln for ln in stderr.splitlines() if not _noise_re.search(ln)]
     return "\n".join(lines).strip()
+
+
+def _doubao_result(args: list[str], prompt: str | None = None) -> dict:
+    """用独立目录运行 CLI。提示词走管道，MCP 的 stdin 只接收协议消息。"""
+    try:
+        with tempfile.TemporaryDirectory(prefix="ai-crew-doubao-") as workspace:
+            result = subprocess.run(
+                [DOUBAO_BIN, "-C", workspace, *args, "--json"],
+                cwd=workspace, input=prompt, stdin=subprocess.DEVNULL if prompt is None else None,
+                capture_output=True, encoding="utf-8", timeout=60 if prompt is None else 1800,
+            )
+    except FileNotFoundError as exc:
+        raise RuntimeError("未找到豆包 CLI，请安装 doubao 或设置 DOUBAO_BIN。") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"豆包 CLI 超时（{exc.timeout} 秒）") from exc
+
+    try:
+        envelope = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        envelope = {}
+    if not isinstance(envelope, dict):
+        envelope = {}
+    if result.returncode or envelope.get("is_error") or envelope.get("subtype") != "success":
+        messages = envelope.get("errors") or []
+        detail = "\n".join(str(item) for item in messages) if isinstance(messages, list) else str(messages)
+        raise RuntimeError(detail or f"豆包 CLI 未返回成功结果（退出码 {result.returncode}）。{result.stderr[-500:]}")
+    payload = envelope.get("result")
+    if not isinstance(payload, dict):
+        raise RuntimeError("豆包 CLI 返回的 JSON 缺少 result 对象")
+    return payload
+
+
+def _doubao_text(prompt: str, model: str | None, effort: str | None) -> str:
+    if not prompt.strip():
+        raise ValueError("请输入非空提示词")
+    args = ["--permission-mode", "ask_always"]
+    if model is not None:
+        args.extend(["--model", model])
+    if effort is not None:
+        args.extend(["--effort", effort])
+    payload = _doubao_result([*args, "-p", "-"], prompt)
+    content = payload.get("content")
+    if payload.get("type") != "text" or not isinstance(content, str) or not content.strip():
+        raise RuntimeError("豆包 CLI 未返回正文")
+    return content
 
 
 def run_command(cmd: list[str], timeout: int = 1800) -> dict[str, str]:
@@ -354,23 +402,27 @@ def _deai_prompt(text_block: str, extra: str) -> str:
     )
 
 
-def _deai_one(text_block: str, model: str, effort: str, extra: str) -> tuple[str, str]:
-    """改写单块，返回 (改写正文, stderr)。纯文本改写不需工具，不传 --allow-all-tools。"""
+def _deai_one(text_block: str, model: str | None, effort: str | None,
+              extra: str, provider: str) -> tuple[str, str]:
+    """两个渠道共用同一份改写指令。"""
+    prompt = _deai_prompt(text_block, extra)
+    if provider == "doubao":
+        return _doubao_text(prompt, model, effort), ""
     result = run_command(
-        [COPILOT_BIN, "--model", model, "--effort", effort, "--silent",
-         "-p", _deai_prompt(text_block, extra)],
+        [COPILOT_BIN, "--model", model or NOVEL_DEAI_MODEL, "--effort",
+         effort or NOVEL_DEAI_EFFORT, "--silent", "-p", prompt],
         timeout=1800,
     )
     return result["stdout"], result["stderr"]
 
 
-def _deai_worker(job_id: str, chunks: list[str], model: str, effort: str,
-                 extra: str, output_file: str) -> None:
+def _deai_worker(job_id: str, chunks: list[str], model: str | None, effort: str | None,
+                 extra: str, output_file: str, provider: str) -> None:
     """后台线程：逐块改写并拼接，进度写入 _deai_jobs；完成后落地到 deai_jobs/<id>.txt（及可选 output_file）。"""
     outs: list[str] = []
     try:
         for i, ch in enumerate(chunks):
-            out, err = _deai_one(ch, model, effort, extra)
+            out, err = _deai_one(ch, model, effort, extra, provider)
             if not out:
                 with _deai_lock:
                     _deai_jobs[job_id].update(
@@ -382,6 +434,7 @@ def _deai_worker(job_id: str, chunks: list[str], model: str, effort: str,
         full = "\n\n".join(outs)
         # 结果只落盘、不留在内存（避免 _deai_jobs 长期占用 RAM）；按 job_id 的那份始终保留以便取回
         try:
+            DEAI_JOBS_DIR.mkdir(parents=True, exist_ok=True)
             (DEAI_JOBS_DIR / f"{job_id}.txt").write_text(full, encoding="utf-8")
             if output_file:
                 op = Path(output_file).expanduser()
@@ -486,16 +539,35 @@ async def list_tools() -> list[types.Tool]:
             },
         ),
 
-        # ── 2.5 小说去 AI 味 / 增人味 ───────────────────────────────────────
+        types.Tool(
+            name="doubao_models",
+            description="查询当前豆包账号的可用模型 ID、名称、默认模型及各模型的推理强度。",
+            inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+        ),
+        types.Tool(
+            name="doubao",
+            description="通过本机已登录的豆包 CLI 执行一次文本任务。模型及可选强度见 doubao_models。",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "minLength": 1, "description": "完整提示词"},
+                    "model": {"type": "string", "minLength": 1, "description": "模型 ID 或唯一名称，默认由豆包选择"},
+                    "effort": {"type": "string", "enum": DOUBAO_EFFORTS, "description": "省略时使用模型默认强度"},
+                },
+                "required": ["prompt"],
+            },
+        ),
+
+        # ── 小说去 AI 味 / 增人味 ──────────────────────────────────────────
         types.Tool(
             name="novel_deai",
             description=(
-                "对中文小说做\"去 AI 味 / 增人味\"改写（gemini-3.1-pro-preview，effort=high）。\n"
+                "对中文小说做去 AI 味改写。默认走 Copilot，也可选 provider=doubao。\n"
                 "清除机器腔，改 show-don't-tell + 长短句；死守情节·人物·对话·视角·专名不变，篇幅约 ±20%。\n"
                 "用法：\n"
                 "① 短文本（≤约1600字）：直接传 text 或 file_path → 同步返回改写全文。\n"
                 "② 整章（>1600字，3000-5000字也行）：直接传 text 或 file_path → 转后台任务，"
-                "立即返回【任务号 job_id】（不会超时）；默认【整章一次过、不切块】，充分用 1M 上下文、跨段最连贯。\n"
+                "立即返回【任务号 job_id】；默认整章一次提交。\n"
                 "   随后反复调用 novel_deai(job=\"该job_id\") 轮询（每次最多等约 20 秒），"
                 "完成时一次性返回整章改写正文。\n"
                 "   如想更稳地保住篇幅/专名（牺牲一点跨段连贯），可传 chunk_chars（如 2500/1200）改成分块。"
@@ -525,17 +597,17 @@ async def list_tools() -> list[types.Tool]:
                     },
                     "chunk_chars": {
                         "type":        "integer",
+                        "minimum":     1,
                         "description": "后台改写的分块粒度。默认极大=整章一次过（不切块）；传小值（如 2500/1200）改成分块以更稳保真",
                         "default":     NOVEL_DEAI_CHUNK,
                     },
-                    "model": {
-                        "type":    "string",
-                        "default": NOVEL_DEAI_MODEL,
-                    },
+                    "provider": {"type": "string", "enum": ["copilot", "doubao"], "default": "copilot"},
+                    "model": {"type": "string", "minLength": 1,
+                              "description": f"Copilot 默认 {NOVEL_DEAI_MODEL}；豆包接受 doubao_models 列出的 ID 或名称"},
                     "effort": {
                         "type":    "string",
-                        "enum":    ["low", "medium", "high", "xhigh"],
-                        "default": NOVEL_DEAI_EFFORT,
+                        "enum":    DOUBAO_EFFORTS,
+                        "description": "Copilot 支持 low/medium/high/xhigh，默认 high；豆包使用对应模型支持的档位",
                     },
                 },
             },
@@ -649,6 +721,16 @@ async def list_tools() -> list[types.Tool]:
 
 @app.call_tool()
 async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
+    if name == "doubao_models":
+        payload = await asyncio.to_thread(_doubao_result, ["model", "list"])
+        if payload.get("type") != "model_list" or not isinstance(payload.get("models"), list):
+            raise RuntimeError("豆包 CLI 返回的 JSON 缺少模型列表")
+        return [types.TextContent(type="text", text=json.dumps(payload["models"], ensure_ascii=False))]
+    if name == "doubao":
+        text = await asyncio.to_thread(_doubao_text, arguments["prompt"], arguments.get("model"),
+                                       arguments.get("effort"))
+        return [types.TextContent(type="text", text=text)]
+
     models        = fetch_gemini_models()
     default_model = models[0] if models else DEFAULT_MODEL
 
@@ -732,6 +814,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextCont
 
         # —— 轮询模式：取后台任务进度/结果（最长 ~20s 长轮询，自动节流轮询频率）——
         if job:
+            if not re.fullmatch(r"[0-9a-f]{12}", job):
+                return [types.TextContent(type="text", text="任务号格式错误，请使用提交时返回的 job_id")]
             def _snapshot() -> dict | None:           # 在锁内拷贝，避免读到 worker 写一半的状态
                 with _deai_lock:
                     raw = _deai_jobs.get(job)
@@ -763,8 +847,11 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextCont
         file_path   = arguments.get("file_path", "")
         output_file = arguments.get("output_file", "")
         extra       = arguments.get("extra", "")
-        model       = arguments.get("model", NOVEL_DEAI_MODEL)
-        effort      = arguments.get("effort", NOVEL_DEAI_EFFORT)
+        provider    = arguments.get("provider", "copilot")
+        model       = arguments.get("model")
+        effort      = arguments.get("effort")
+        if provider == "copilot" and effort not in (None, "low", "medium", "high", "xhigh"):
+            raise ValueError("Copilot 的 effort 支持 low、medium、high、xhigh")
         chunk_chars = int(arguments.get("chunk_chars", NOVEL_DEAI_CHUNK))
 
         if file_path and not text_in:
@@ -780,7 +867,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextCont
 
         # 短文本 → 同步单次返回（保持原行为，最省事）
         if len(text_in) <= NOVEL_DEAI_SYNC_LIMIT:
-            out, err = _deai_one(text_in, model, effort, extra)
+            out, err = await asyncio.to_thread(_deai_one, text_in, model, effort, extra, provider)
             if not out:
                 return [types.TextContent(type="text", text=f"（空输出）\n{err}")]
             if output_file:
@@ -798,7 +885,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextCont
         job_id = uuid.uuid4().hex[:12]
         with _deai_lock:
             _deai_jobs[job_id] = {"status": "running", "done": 0, "total": len(chunks)}
-        _deai_executor.submit(_deai_worker, job_id, chunks, model, effort, extra, output_file)
+        _deai_executor.submit(_deai_worker, job_id, chunks, model, effort, extra, output_file, provider)
         how = "整章一次性改写" if len(chunks) == 1 else f"切成 {len(chunks)} 块逐块改写"
         return [types.TextContent(type="text", text=(
             f"整章（{len(text_in)} 字）已在后台{how}（避免单次超时）。\n"
